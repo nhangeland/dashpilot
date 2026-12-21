@@ -39,9 +39,10 @@ For UI changes, put before and after screenshots of both apps in the PR.
 
 **Reading.** Reviewers post screenshots and videos in PR comments as `https://github.com/user-attachments/assets/<id>` links, and `gh pr view --comments` shows only the URL. Download each one before you answer the comment: `curl -sSL -o <dir>/shot.png <url>` into a new empty temp dir, then open the image. For a video, look at frames: `ffmpeg -i clip.mp4 -vf fps=1 <dir>/frame-%02d.png`. If you get a 404, add `-H "Authorization: token $(gh auth token)"`.
 
-**Posting.** `gh` and the API can't upload to `user-attachments`; only the web UI can. Commit the images to the `pr-assets` branch of your fork instead:
+**Posting.** `gh` 2.108 and later uploads images and videos with `--attach` on `gh pr create`, `gh pr edit` and `gh pr comment` (not on issues or reviews). Never commit screenshots to the repo.
 
-- `pr-assets` is an orphan branch with no code. Never commit screenshots to a code branch. Put each PR's images in its own folder (`<topic>/`), named `<ios|android>-<screen>-<before|after>.png`. Add the folder, with what "before" and "after" are built from, to the branch's `README.md`.
-- Embed with `<img src="https://raw.githubusercontent.com/<owner>/dashpilot/pr-assets/<topic>/<file>.png" width="170">`, in a table with one row per screen and the columns iOS before, iOS after, Android before, Android after. Above the table, say what "before" is (a commit or the PR this one is stacked on), which simulator and emulator were used, and that the data source was Demo.
-- Push `pr-assets` before you open or edit the PR, then check that every image loads.
-- Raw links don't play videos. For a video, ask the user to drag it into the PR description.
+- Write the body with Markdown references to local files, `![iOS after](./ios-drive-after.png)`, and pass each file with `--attach`. `gh` uploads them and rewrites each reference to its `user-attachments` URL. A file the body doesn't reference is appended at the end.
+- Only `![alt](path)` is rewritten, not `<img src="path">`. For a table of phone screenshots, which needs `width="170"`, upload first, then read the URLs back with `gh pr view --json body`, turn each into `<img src="<url>" alt="<alt>" width="170">`, and save the body with `gh pr edit --body-file`.
+- Lay screenshots out in a table with one row per screen and the columns iOS before, iOS after, Android before, Android after. Above the table, say what "before" is (a commit or the PR this one is stacked on), which simulator and emulator were used, and that the data source was Demo.
+- Videos render as a player.
+- If some uploads fail, `gh` still saves the PR with the rest and exits non-zero. Check the exit status, then open the PR and check that every image loads.
