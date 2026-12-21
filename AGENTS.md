@@ -20,6 +20,37 @@ The iOS app follows Apple's Human Interface Guidelines, and Android follows the 
 - **Navigation:** iOS shows the system tab bar in portrait and on foldables, and the custom side rail in landscape on other iPhones (`dashpilotApp.swift`). Screens use system titles and back buttons.
 - **Strings:** new user-facing text goes in `Localizable.xcstrings` and `res/values/strings.xml`. Say in the PR if the de/hu translations are missing.
 
+## Car data and DashKit
+
+For any change to decoding, `CarState`, `VehicleControl` or automation settings, follow the [car-data skill](./.claude/skills/car-data/SKILL.md). Nothing checks these lists, and a missed entry reads 0.
+
+- **Decoding** lives only in the DBC files and the two mappers in `bridge/car/cars/tesla.h`. Never parse bytes or match CAN ids in Kotlin or Swift. Each DBC exists twice, in the Android assets and the iOS resources: change both.
+- **CAN subscriptions:** DashKit forwards only the ids the mapper reads in a probe run. Keep reads unconditional, and link the firmware PR if the firmware doesn't forward the message yet.
+- **New `CarState` field:** append it after the last offset in `car_state.h`. Android reads the array by index, and `FIELD_COUNT` is hard-coded in Kotlin too.
+- **Stored ids are frozen:** opcodes (taken from the firmware's `vehicle_control.h`), control ids, gesture values, `CarModel` ids and pref keys.
+- **Automation settings** are saved, sent on change and re-sent on every connect, with one default, in both apps.
+
+## App state and threading
+
+- **One connection:** a single `ConnectionViewModel` owns the session. Tabs, rotation and previews must not reconnect. On Android it must never hold the Activity (convert to `applicationContext` before `launch`). `configChanges` keeps rotation from recreating the Activity, so test with a dark-mode or language change.
+- **App-wide state** (`ControlsState`, `FirmwareFeatures`, `CommandFeedback`) is reset on teardown and link loss, so a stale "in gear" can't survive a reconnect.
+- **Bluetooth:** Android runs one GATT operation at a time, so use the retry helpers in `DashKitBleManager`. On iOS, never call `VehicleControl.send` from a Bluetooth callback: it deadlocks on `queue.sync`.
+- **iOS car data:** each view gets its own `dashStateStream()` in `.task`. Read `latestDashState` only in actions; in `body` it re-renders at 25 Hz.
+- **Off screen, no work:** stop per-frame processing when its screen isn't visible. Keep formatting off the main thread.
+
+## Files and builds
+
+- **Edit `dash-apps/`, never the copies** the build syncs into the app folders (gitignored and overwritten). Regenerate web-compose's `widgets/_generated.*` with `node scripts/build-compose-widgets.js` rather than editing them.
+- **New `.cc` in `bridge/`:** add it to `dashpilot-android/bridge/CMakeLists.txt` and the Xcode project by hand. Files under `dashpilot-ios/dashpilot/` are picked up automatically.
+- **iOS CI uses Xcode 26.0:** wrap newer SDK APIs in `#if canImport(UIKit, _version: …)` as well as `#available`.
+- **Developer tools and experiments** go under Settings › Developer, with the default path unchanged.
+
+## Code style
+
+- **Keep it short:** one-line comments, no doc comments, short README additions. Reviewers ask for this more than anything else.
+- **Reuse the existing path:** no new helper, wrapper or special case when the existing mechanism works, and set or clamp each value in one place.
+- **Gate the same way on both platforms**, not only ship on both (data source, firmware, gear).
+
 ## Compose pitfalls
 
 - A `BoxWithConstraints` (any `SubcomposeLayout`) has no intrinsic size. `Modifier.height(IntrinsicSize.Min)` on a parent of one crashes at runtime.
@@ -32,6 +63,10 @@ A build alone doesn't count. Run the screen you changed:
 - **iOS:** build the `dashpilot` scheme for the simulator and run it on a current iPhone. For layout changes, also check an iPhone Duo (folded and unfolded) and the driving dashboard.
 - **Android:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintVitalRelease` in `dashpilot-android`, then run it in an emulator.
 - **Without a car:** set the data source to **Demo** (iOS: Settings › Developer › Data source; Android: Settings › Data source).
+- **Bridge:** `cmake -B build-host -S . && cmake --build build-host && ctest --test-dir build-host` in `dashpilot-android/bridge`.
+- **Car-facing changes** (decoding, commands, the connection) need a test on a car with a real DashKit. Demo hides connection and subscription bugs.
+
+CI only builds (plus the manifest and widget checks): it runs no tests and no lint, so green CI proves little. Don't add app unit tests; iOS has no test target and Android CI doesn't run them. Decoder tests from real CAN frames go in `dashpilot-android/bridge/tests/`. In the PR's Testing section, list what you ran and on what (phone, car, firmware), and what you didn't.
 
 For UI changes, put before and after screenshots of both apps in the PR.
 
