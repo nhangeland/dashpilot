@@ -20,7 +20,7 @@ Read the relevant checklist before starting, even if your tool doesn't load skil
 ## Conventions
 
 - **UI:** use `.dashFont` and 44 × 44 pt targets on iOS, `sp` and 48 × 48 dp on Android. Keep the dark palettes in sync. Label controls, respect safe areas and localize strings in `Localizable.xcstrings` and `res/values/strings.xml`.
-- **Commands:** use `CommandFeedback` and check `FirmwareFeature` before sending. Explain disabled controls. Opening the car requires confirmation and is disabled in gear.
+- **Commands:** use `CommandFeedback`. Check `FirmwareFeature` for firmware-dependent actions. Require a fresh Park signal for doors and both trunks. Ask first for door unlatch and frunk commands. The powered rear trunk uses one button for both directions and needs no dialog.
 - **Persistence:** preserve stored IDs and keys or migrate them. Re-sync durable settings on connect, never one-shot commands or temporary limits.
 - **Decoding:** use the shared C++ mappers and update both apps' DBC copies. The Android `CarState` array is append-only.
 - **Connection:** tabs, rotation and previews must not restart the live `ConnectionViewModel` session. Clear session state on link loss. On Android take `applicationContext` before launching long-lived work.

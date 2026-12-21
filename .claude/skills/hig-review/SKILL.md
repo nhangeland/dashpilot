@@ -34,7 +34,9 @@ Start with [SwiftUI views](../../../dashpilot-ios/dashpilot/UI/), [iOS control v
 **Controls and safety**
 
 - Check 44 × 44 pt / 48 × 48 dp touch targets, including trailing icons. Offer a visible or accessible alternative to gestures such as long-press pinning.
-- If the actual state is unknown, use explicit actions rather than a guessed toggle. Confirm destructive and car-opening actions first. Disable unsafe actions in gear and explain unavailable controls, including disconnection and unsupported firmware.
+- If the actual state is unknown, use explicit actions instead of a guessed toggle. Explain why a control is unavailable.
+- Check the confirmation dialogs for destructive actions, door unlatch and the frunk. The powered rear trunk uses the same command to open and close. It needs no dialog.
+- Check that doors and both trunks require a fresh Park signal, including pinned controls. Check that a gear change blocks an open confirmation dialog. Check the same restriction before a firmware transfer starts.
 - Check command feedback (haptic and visible failure) without operating a real vehicle. Bluetooth permission prompts need context and a recovery path if denied or switched off.
 
 ## Verify and report

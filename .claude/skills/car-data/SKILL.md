@@ -30,7 +30,9 @@ Paths below use [A/](../../../dashpilot-android/app/src/main/java/com/softwiredt
 ## Commands and automations
 
 - Match the firmware's `vehicle_control.h` in `A/ble/VehicleControl.kt` and `I/BLE/VehicleControl.swift` (`[opcode][value_lo][value_hi]`). Match `gestureValue` to `multi_finger_action_t`. Preserve `ControlAction.id`, `CarModel` IDs and preference keys; migrate stored values if necessary.
-- Apply the same data source, gear and firmware gates on both platforms. Add the first supported version to `FirmwareFeature` for new firmware-dependent features. Route user actions through the shared `CommandFeedback` path. Never replay a one-shot action.
+- Apply the same data source, gear and firmware checks on both platforms. Add the first supported version to `FirmwareFeature`. For regen commands and gestures, also check the SET opcode in the status frame.
+- Use a fresh Park sample from the current connection for closures and firmware installs. A cached dashboard value or an unknown gear cannot authorize either action. Check Park again at dispatch.
+- Route user commands through `CommandFeedback`. Match each response to its own write. Never replay a one-shot action.
 - **Durable settings:** on Android, store the preference in `DashboardPrefs.kt`, load it in `ConnectionViewModel.loadAutomations()`, save and send changes in `update*()` and re-sync in `connect()`. On iOS, use `@AppStorage`, send on change and update `resyncDashKitAutomations()`. Match defaults everywhere, including when a key has never been written.
 - **Temporary limits:** never persist or re-send a value the firmware clears on its own, such as the regen limit. Clear stale session state on disconnect.
 - Android accepts one GATT operation at a time. Use `DashKitBleManager`'s retry helpers for setup operations, not delayed replay of car actions. On iOS, leave the BLE queue before calling `VehicleControl.send`; `characteristic()` calls `queue.sync`.
