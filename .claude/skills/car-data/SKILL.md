@@ -1,60 +1,42 @@
 ---
 name: car-data
-description: Checklists for adding car data or DashKit commands to DashPilot - a new CAN signal or CarState field (DBC, bridge mappers, both apps, dash-app bridge), a new DashKit opcode, or a new automation setting. Use for any change to decoding, CarState, VehicleControl or the automation settings.
+description: Trace or change DashPilot CAN decoding, CarState fields, web and Rive dashboard bindings, DashKit commands, VehicleControl opcodes or automation settings across iOS and Android.
 ---
 
 # Car data and DashKit commands
 
-Nothing generates or checks these lists. A missed entry compiles and then reads 0, `undefined` or a shifted value, so go through every line. Paths: `A/` is `dashpilot-android/app/src/main/java/com/softwiredtech/dashpilot/`, `I/` is `dashpilot-ios/dashpilot/`. Commit df4639a (accelerator pedal) is a complete example of a new field, c6b2a26 (Signal Off) of a new setting.
+Use the sections that apply. A new signal, a dashboard binding and a command are different changes. Follow [AGENTS.md](../../../AGENTS.md) for scope, permissions and build commands. Examples: `df4639a` (accelerator pedal) and `c6b2a26` (Signal Off).
 
-## New CAN signal or CarState field
+Paths below use [A/](../../../dashpilot-android/app/src/main/java/com/softwiredtech/dashpilot/) for Android sources and [I/](../../../dashpilot-ios/dashpilot/) for iOS sources.
 
-**Decoding**
-1. DBC: add the `BO_`/`SG_` entry to both copies of the car's DBC, `dashpilot-android/app/src/main/assets/vehicles/tesla/` and `I/Resources/vehicles/tesla/`. They are byte-identical; keep them so (`cmp`). Check whether Juniper (`new_gen_juniper.dbc`) needs it too.
-2. Mappers in `bridge/car/cars/tesla.h`: read the signal with `cp.get(bus, "MSG", "SIG")` in `TeslaDashKitMapper` and `TeslaJuniperMapper`, or say in the PR why one car doesn't have it. They read many messages on different buses; check the bus in each DBC. A wrong bus, message or signal name returns 0 without an error.
-3. Multiplexed messages: read the value only when the mux signal selects its page, as the BMS, VCFRONT and TPMS reads do. Otherwise the other pages overwrite it with 0.
-4. Keep the read unconditional, or conditioned only on its own message. The DashKit forwards only the CAN ids a probe run of the mapper asks for (`bridge/car/can_subscriptions.h`), so a read behind another message's value is never subscribed and never arrives from the car. Update the counts in `dashpilot-android/bridge/tests/can_subscriptions_test.cpp`.
-5. The DashKit firmware must forward the message. If it doesn't yet, link the dashkit-firmware PR in this PR.
-6. No byte parsing, CAN ids, bus numbers or car-type checks in Kotlin or Swift. Decoding lives in the DBC and the mappers only. No fallbacks for older firmware.
+## CAN signals
 
-**CarState (positional on Android)**
-7. `bridge/car/car_state.h`: add the field, write it in `toArray` after the last offset, add a `*_OFFSET` after the last one and update `FIELD_COUNT`. Never insert in the middle: Android reads the array by index, so every later value would shift.
-8. iOS bridge: `BridgeCarState` in `bridge/bridge_ios.h` and `carStateToBridge` in `bridge/bridge_ios.cpp`. Keep `bridge_ios.h` plain C.
+1. Find the message and signal in `bus_1_tesla_vehicle.dbc` (legacy) and `new_gen_juniper.dbc` (Juniper). Add missing `BO_`/`SG_` entries only for supported variants. Keep each changed DBC byte-identical (`cmp`) in `dashpilot-android/app/src/main/assets/vehicles/tesla/` and `I/Resources/vehicles/tesla/`.
+2. **Confirm the bus per variant.** Both buses load the same DBC for a given car. Use the existing [Tesla mappers](../../../bridge/car/cars/tesla.h), firmware routing or a recorded frame, not the DBC filename. For example, `UI_hvacRequest` is on bus 1 for `TeslaDashKitMapper` and bus 0 for `TeslaJuniperMapper`.
+3. Decode in the mapper with `cp.get(bus, "MSG", "SIG")`, not a second parser in Kotlin or Swift. A missing frame can look like zero. When zero is valid, check availability (see TPMS `getRaw`). For multiplexed messages, update only on the matching page.
+4. The [subscription probe](../../../bridge/car/can_subscriptions.h) runs a fresh mapper, usually without frames. Read each message unconditionally or gate on that same message, never another message's value. In `can_subscriptions_test.cpp`, check the expected `(bus, ID)` and change counts only when the number of distinct pairs changes.
+5. Check firmware support. Link the firmware PR if forwarding needs a change. Document unsupported variants rather than guessing values or adding speculative fallbacks.
 
-**Android**
-9. `A/datamodel/dash/CarState.kt`: the field with a default value (Gson needs every parameter to have one) and `FIELD_COUNT`.
-10. `A/vehicle/CanFrameDecoder.kt`: `arrayToCarState`, at the new index.
-11. `A/js/CarStateBridge.kt`: a `@Volatile` field, its line in `update()`, and a no-argument `@JavascriptInterface` getter, `getX()` or `isX()` for a boolean. Without it, web dashboards read `undefined` on Android.
-12. `A/datamodel/dash/DashValues.kt` for Rive; new `DashState` fields also go in `DashboardPreviewScreen`.
-13. `A/datasource/DemoDataSource.kt`.
+## CarState and dashboard bindings
 
-**iOS**
-14. `I/Models/CarState.swift`: the property, `init(from bridge:)`, and `init(from decoder:)` with `decodeIfPresent` and the same default. Commit b10712f fixed TPMS fields missing from the decoder.
-15. `I/JS/CarStateBridge.swift`: the JSON for web dashboards is one hand-written string.
-16. `I/Models/DashValues.swift` for Rive, and `I/DataSource/DemoDataSource.swift`.
+- **Native layout:** add the field in [car_state.h](../../../bridge/car/car_state.h). Append its offset and `toArray` slots after the last group; preserve all existing indices. Update C++ `FIELD_COUNT`, `A/datamodel/dash/CarState.kt` and `A/vehicle/CanFrameDecoder.kt` (`arrayToCarState`). Keep Kotlin defaults for missing WebSocket keys.
+- **Layout tests:** search for `FIELD_COUNT` in `dashpilot-android/app/src/test` and `dashpilot-android/bridge/tests`. Update expected totals in `TapGestureBindingTest.kt`, `tesla_tap_gesture_test.cpp` and `tesla_accel_pedal_test.cpp` without moving old offsets. Check that the new slot maps to the intended field.
+- **iOS:** update `BridgeCarState` in `bridge/bridge_ios.h`, `carStateToBridge` in `bridge/bridge_ios.cpp`, and `I/Models/CarState.swift` (property, bridge initializer and `init(from decoder:)` with `decodeIfPresent` and a matching default). Keep the header C-compatible.
+- **Units:** follow the [dashboard contract](../../../dash-apps/README.md#carstate). Convert only user-unit-dependent fields in both `toImperial()` methods. Preserve missing values and availability flags. `egoSpeed` is already in display units, `stopLineDist` stays in metres and TPMS temperatures stay in °C.
+- **Demo:** use representative values in both `DemoDataSource` implementations. For new `DashState` properties, check `A/ui/DashboardPreviewScreen.kt` too.
+- **Web, if exposed:** update `A/js/CarStateBridge.kt` (`@Volatile` field, `update()`, no-argument `@JavascriptInterface` getter `getX()` or `isX()`) and the JSON in `I/JS/CarStateBridge.swift`. Check web-compose's `core/host.js` (`NATIVE_GETTERS`) and `core/signals.js`.
+- **Rive, if exposed:** update `A/datamodel/dash/DashValues.kt`, `I/Models/DashValues.swift` and `dash-apps/rive/dash-demo/viewmodel.rml`. Document the public key, unit and unavailable value in the dash-apps README. Expose interpreted values, not raw bits or private identifiers.
 
-**Both apps and dash apps**
-17. Units: the bridge emits DBC units (metric). For a distance or temperature, convert in `toImperial()` in both `CarState` files, nowhere else.
-18. `dash-apps/README.md`: the key, its unit and meaning, in a short row. `dash-apps/rive/dash-demo/viewmodel.rml` for Rive; web-compose reads keys through `NATIVE_GETTERS` in `core/host.js` and `core/signals.js`.
-19. Give dash apps interpreted values (a color and a brightness), not raw bits.
-20. Don't change what an existing field means without an in-car check.
+## Commands and automations
 
-## New DashKit command or automation setting
+- Match the firmware's `vehicle_control.h` in `A/ble/VehicleControl.kt` and `I/BLE/VehicleControl.swift` (`[opcode][value_lo][value_hi]`). Match `gestureValue` to `multi_finger_action_t`. Preserve `ControlAction.id`, `CarModel` IDs and preference keys; migrate stored values if necessary.
+- Apply the same data source, gear and firmware gates on both platforms. Add the first supported version to `FirmwareFeature` for new firmware-dependent features. Route user actions through the shared `CommandFeedback` path. Never replay a one-shot action.
+- **Durable settings:** on Android, store the preference in `DashboardPrefs.kt`, load it in `ConnectionViewModel.loadAutomations()`, save and send changes in `update*()` and re-sync in `connect()`. On iOS, use `@AppStorage`, send on change and update `resyncDashKitAutomations()`. Match defaults everywhere, including when a key has never been written.
+- **Temporary limits:** never persist or re-send a value the firmware clears on its own, such as the regen limit. Clear stale session state on disconnect.
+- Android accepts one GATT operation at a time. Use `DashKitBleManager`'s retry helpers for setup operations, not delayed replay of car actions. On iOS, leave the BLE queue before calling `VehicleControl.send`; `characteristic()` calls `queue.sync`.
 
-1. Opcode: take it from the firmware's `vehicle_control.h` and add it to `A/ble/VehicleControl.kt` and `I/BLE/VehicleControl.swift`. Packets are `[opcode][value_lo][value_hi]`. Never pick a free number yourself.
-2. Ids that users' phones store never change: opcodes, `ControlAction.id` and `gestureValue` (must match the firmware's `multi_finger_action_t`), `CarModel` ids, pref and `@AppStorage` key strings. Migrate an old key instead of renaming it.
-3. An automation setting, in both apps:
-   - save it (`A/datamodel/dash/DashboardPrefs.kt`, `@AppStorage` on iOS);
-   - send it when it changes and DashKit is connected (Android: an `update*()` in `ConnectionViewModel`, debounced for sliders);
-   - re-send it on every connect (Android's re-sync block in `ConnectionViewModel.connect()`, iOS `resyncDashKitAutomations()`);
-   - use the same default in each place: `@AppStorage` defaults are not stored, so the iOS re-sync repeats them.
-   A value the firmware drops on its own (the regen limit) is neither saved nor re-sent.
-4. One-shot car commands go through the shared command path so they get `CommandFeedback`. They must not queue up and replay later.
-5. Android allows one GATT operation at a time: a write next to another write, read or subscribe needs the retry helpers in `DashKitBleManager`. On iOS, never call `VehicleControl.send` from a Bluetooth callback: `characteristic()` does `queue.sync` on the BLE queue and deadlocks.
-6. Gate it the same way on both platforms (data source, firmware version via `FirmwareFeature`, gear).
+## Verify the affected path
 
-## Verify
-
-- Bridge: `cmake -B build-host -S . && cmake --build build-host && ctest --test-dir build-host` in `dashpilot-android/bridge`. A decoder test goes in `dashpilot-android/bridge/tests/`, built from real CAN frames, registered in that `CMakeLists.txt`.
-- Both apps build, and the value shows in a web and a Rive dashboard on Demo data.
-- Test on a car with a real DashKit, and write in the PR what you tested on (phone, car, firmware). Demo and WebSocket can't show a missing subscription or a firmware gap.
+- For decoding, run the bridge host tests and Android binding tests. Prefer real recorded frames in `dashpilot-android/bridge/tests/` and register new host tests in the adjacent `CMakeLists.txt`.
+- For public bindings, check web and Rive on both platforms with Demo, including missing data and both unit settings. For durable settings, check a fresh install, an offline edit and reconnect.
+- Real decoding, firmware behavior and connectivity need a car and DashKit. Obtain explicit approval before live operation; otherwise report validation as pending. Record the phone, car, firmware and what was actually verified.

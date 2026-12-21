@@ -1,82 +1,46 @@
 ---
 name: hig-review
-description: Audit DashPilot screens against Apple's Human Interface Guidelines (and the matching Android rules), fix what fails in both apps, and verify in the simulator and emulator. Use when asked for a HIG, design, accessibility or UX review, or before merging a large UI change.
+description: Review DashPilot screens against Apple's Human Interface Guidelines and Android Material conventions. Use for HIG, accessibility, design or UX reviews and verification of UI changes. Report findings by default.
 ---
 
 # HIG review
 
-Review the screens in scope (the whole app, or what the current diff touches) against the checklist below. The rules in [AGENTS.md](../../../AGENTS.md) are the short version; this is the full pass.
+**Review only unless the user requests fixes.** Follow [AGENTS.md](../../../AGENTS.md). Don't edit files, publish screenshots or change a PR as part of a review.
 
-## 1. Find the screens
+## Choose the scope first
 
-- iOS: `dashpilot-ios/dashpilot/UI/` and the views in `Models/VehicleControls.swift`.
-- Android: `dashpilot-android/app/src/main/java/com/softwiredtech/dashpilot/ui/`.
-- Dashboards: `dash-apps/`. They draw under the system bars, so check them for safe areas as well.
+- **Targeted review:** identify the requested screens or changed component and their counterparts on both platforms. Check the affected states and layouts, not the entire app.
+- **Full audit:** for an app-wide request or a change to shared navigation or layout, cover Drive, Commands, Automations, Settings, Settings › DashKit, Battery, Climate and the driving dashboard.
+- **Before editing UI:** capture the baseline on both platforms. Record the commit, device, data source, orientation, text size and screen state so the after shots are comparable. If no baseline is available, say so.
 
-List each screen with its iOS and Android file before you start, so nothing gets reviewed in one app only.
+Start with [SwiftUI views](../../../dashpilot-ios/dashpilot/UI/), [iOS control views](../../../dashpilot-ios/dashpilot/Models/VehicleControls.swift), [Compose screens](../../../dashpilot-android/app/src/main/java/com/softwiredtech/dashpilot/ui/) and [dash apps](../../../dash-apps/) as relevant.
 
-## 2. Checklist
+## Check each affected screen
 
-Check every item for each screen. Write down what fails, with `file:line`.
+**Layout and navigation**
 
-**Layout and safe areas**
-- Nothing interactive or essential sits under the Dynamic Island, notch, home indicator or camera cutout, in portrait and in landscape.
-- iPhone Duo, folded and unfolded: there is no top inset, and the status bar is a strip on the trailing side. Corner-anchored controls collide with content there.
-- The driving dashboard has a visible way out (the back button), and nothing on it moves with the data. For example, units don't shift as the speed's digit count changes.
-- Content fits at the largest Dynamic Type size without clipping. Scroll rather than truncate.
+- Keep essential content and controls clear of the notch, Dynamic Island, home indicator and camera cutout. Test portrait and landscape for layout changes. On iPhone Duo check folded and unfolded layouts, including the trailing status strip.
+- On iOS, measure safe areas on a view that respects them; `GeometryReader` under `.ignoresSafeArea()` can report zero. Use the system tab bar in portrait and on foldables, and the custom rail on other landscape iPhones.
+- Check titles, back navigation, tapping the selected tab to return to the root and a visible way out of the driving dashboard. Changing digit counts shouldn't move units or controls.
+- In Compose, avoid intrinsic sizing above `BoxWithConstraints` or another `SubcomposeLayout`. Omit a disabled `clickable` if its parent must still receive a long press.
 
-**Text and color**
-- Fixed sizes use `.dashFont` (iOS) or `sp` (Android).
-- Contrast is at least 4.5:1 for text under 18 pt and 3:1 for large text and icons. Compute it; don't eyeball it. On the accent green, use `dashOnAccent` / `OnAccentColor`.
-- Nothing depends on color alone: the state is also in text, an icon or the shape.
-- The app is always dark: no light-mode surfaces, white flashes, or light status bar.
+**Text, color and accessibility**
 
-**Controls**
-- Targets are at least 44 pt / 48 dp, including icon buttons and row trailing controls.
-- Toggles with an unknown real state become explicit actions (Open/Close, On/Off).
-- Destructive or car-opening actions (doors, frunk, firmware update) ask first and say what will happen.
-- Controls that can't work right now (in gear, old firmware, disconnected) are disabled and say why. Don't hide them.
-- Every command gives feedback: a haptic, and a visible error when it wasn't sent or DashKit refused it.
-- Gestures have a visible alternative. A long press (like Pin to Drive) is also reachable from a menu or the accessibility actions.
+- Use `.dashFont(size, weight:)` on iOS and `sp` on Android. At the largest text size, allow wrapping or scrolling rather than clipping.
+- Keep the app dark through startup and transitions. Match `UI/Theme/DashTheme.swift` to `ui/theme/Color.kt`. Measure contrast: at least 4.5:1 for normal text and 3:1 for large text and essential icons. Use `dashOnAccent` / `OnAccentColor` on accent green.
+- Convey state with more than color. Verify VoiceOver and TalkBack labels, units, roles, selected states, headings, reading order and row grouping. Keep independent controls separately reachable.
+- Localize strings on both platforms and flag missing German and Hungarian translations.
 
-**Accessibility**
-- VoiceOver / TalkBack: icon-only controls have labels, values read sensibly (units, not "km slash h"), selected states are exposed, headers are marked, and rows read as one element.
-- The reading order follows the visual order.
-- Custom controls declare their trait or role (button, tab bar, adjustable).
+**Controls and safety**
 
-**Navigation and system behavior**
-- iOS: the system tab bar in portrait and on foldables, the custom rail in landscape. Tapping the selected tab returns to the root.
-- Screens have system titles and back buttons.
-- Permission prompts (Bluetooth) come after an explanation, at the moment they are needed. Denied or off states offer Open Settings.
-- Strings are localized in `Localizable.xcstrings` and `strings.xml`. List the missing de/hu translations.
+- Check 44 × 44 pt / 48 × 48 dp touch targets, including trailing icons. Offer a visible or accessible alternative to gestures such as long-press pinning.
+- If the actual state is unknown, use explicit actions rather than a guessed toggle. Confirm destructive and car-opening actions first. Disable unsafe actions in gear and explain unavailable controls, including disconnection and unsupported firmware.
+- Check command feedback (haptic and visible failure) without operating a real vehicle. Bluetooth permission prompts need context and a recovery path if denied or switched off.
 
-## 3. Fix
+## Verify and report
 
-Fix both apps in the same change, and keep fixes minimal and in the existing style. If a rule conflicts with a deliberate product choice (for example the landscape rail instead of the tab bar), keep the choice and list it under "Decisions to review" in the PR instead of changing it.
-
-## 4. Verify
-
-Run the app; reading the code isn't enough.
-
-1. Build:
-   - iOS: the `dashpilot` scheme for the simulator, `CODE_SIGNING_ALLOWED=NO` is fine.
-   - Android: `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintVitalRelease`.
-2. Set the data source to **Demo**:
-   - iOS: Settings › Developer › Data source. It resets when the app relaunches.
-   - Android: Settings › Data source.
-3. Visit every screen you changed. At minimum, check:
-   - Drive, Commands, Automations, Settings, Settings › DashKit, Battery and Climate.
-   - The driving dashboard in both orientations.
-4. Devices:
-   - A current iPhone simulator.
-   - An iPhone Duo simulator, folded and unfolded, including the dashboard.
-   - An Android emulator with a camera cutout.
-5. Turn on the largest text size and VoiceOver or TalkBack for at least the screens you changed.
-6. Take before and after screenshots of each changed screen on both platforms. Use the same data and state in both, so only the change differs. Put them in the PR as a table, uploaded with `gh --attach` (see "GitHub attachments" in [AGENTS.md](../../../AGENTS.md)).
-
-## 5. Report
-
-List, per screen:
-- What failed and how it was fixed, with links to the files.
-- What was left as a decision.
-- What wasn't verified and why (for example, "landscape on a regular iPhone: no rotation in the simulator tools").
+1. Build and run the affected screens using the [project checks](../../../AGENTS.md#verification) and Demo data. If runtime checks are unavailable, label the review static and list what's unverified.
+2. For a full audit, use a current iPhone, an iPhone Duo in both poses and an Android emulator with a cutout. Check both dashboard orientations. Exercise large text and the platform screen reader on affected screens.
+3. Verify disconnection and disabled controls in a **Release** build when relevant. Debug bypasses connection checks in iOS `ControlsView.swift` and Android `ControlScreen.kt`. Demo alone doesn't prove release behavior.
+4. If fixes were requested, make the smallest aligned change, repeat the checks and capture matching after shots. Use [github-attachments](../github-attachments/SKILL.md) for authorized PR uploads.
+5. Report findings by severity with screen, platform, reproduction steps, impact and `file:line`. Separate confirmed fixes, deliberate product choices and skipped checks. Don't describe an untested fix as verified.
