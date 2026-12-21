@@ -72,7 +72,7 @@ Run the app; reading the code isn't enough.
    - An iPhone Duo simulator, folded and unfolded, including the dashboard.
    - An Android emulator with a camera cutout.
 5. Turn on the largest text size and VoiceOver or TalkBack for at least the screens you changed.
-6. Take before and after screenshots of each changed screen on both platforms. Use the same data and state in both, so only the change differs. Put them in the PR as a table.
+6. Take before and after screenshots of each changed screen on both platforms. Use the same data and state in both, so only the change differs. Put them in the PR as a table, hosted on the `pr-assets` branch (see "GitHub attachments" in [AGENTS.md](../../../AGENTS.md)).
 
 ## 5. Report
 
