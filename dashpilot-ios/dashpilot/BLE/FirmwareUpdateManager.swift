@@ -1,5 +1,6 @@
-import Foundation
+import CoreBluetooth
 import CryptoKit
+import Foundation
 import Observation
 
 /// A single firmware release as described by the update manifest hosted on the
@@ -92,11 +93,13 @@ final class FirmwareUpdateManager {
     private static let espImageMagic: UInt8 = 0xE9
     @ObservationIgnored private var uploadingLocal = false
     @ObservationIgnored private var installTask: Task<Void, Never>?
+    @ObservationIgnored private var disposed = false
 
     var otaState: OtaState { ota.state }
     var installedVersion: String? { versionReader.version }
 
     var otaInProgress: Bool { downloading || otaActive }
+    var canCancel: Bool { downloading || otaState.canCancel }
 
     private var otaActive: Bool {
         switch ota.state {
@@ -109,14 +112,12 @@ final class FirmwareUpdateManager {
         ota = DashKitOtaUpdate(manager: manager)
         versionReader = DashKitFirmwareVersion(manager: manager)
         ota.onCompleted = { [weak self] in
-            Task { @MainActor in await self?.runCheck() }
+            Task { @MainActor in await self?.checkForUpdate() }
         }
         ota.onUploaded = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.localFirmware = self.uploadingLocal
-                UserDefaults.standard.set(self.uploadingLocal, forKey: Self.localFirmwareKey)
-            }
+            guard let self else { return }
+            self.localFirmware = self.uploadingLocal
+            UserDefaults.standard.set(self.uploadingLocal, forKey: Self.localFirmwareKey)
         }
     }
 
@@ -129,20 +130,19 @@ final class FirmwareUpdateManager {
     /// installed version first (waiting briefly if it hasn't arrived yet).
     @MainActor
     func checkForUpdate() async {
-        guard !downloading, !otaActive, check != .checking else { return }
-        await runCheck()
-    }
-
-    @MainActor
-    private func runCheck() async {
+        guard !disposed, !Task.isCancelled, !otaInProgress, check != .checking else { return }
         check = .checking
-        guard let manifest = await FirmwareUpdateRepository.fetchManifest(for: DisplaySettings.carModel) else {
+        defer { if check == .checking { check = .idle } }
+        let result = await FirmwareUpdateRepository.fetchManifest(for: DisplaySettings.carModel)
+        guard !disposed, !Task.isCancelled else { return }
+        guard let manifest = result else {
             check = .error(String(localized: "Couldn't check for updates."))
             return
         }
         var current = installedVersion
         if current == nil {
             current = await versionReader.awaitVersion()
+            guard !disposed, !Task.isCancelled else { return }
         }
         guard let current else {
             print("[FwUpdateManager] installed version unknown; offering update anyway")
@@ -157,16 +157,21 @@ final class FirmwareUpdateManager {
     /// the download too.
     @MainActor
     func install(_ manifest: FirmwareManifest) {
-        installTask?.cancel()
-        installTask = Task { await download(manifest) }
+        guard !disposed, !downloading, let session = ota.installSession() else { return }
+        downloading = true
+        installTask = Task { await download(manifest, session: session) }
     }
 
     @MainActor
-    private func download(_ manifest: FirmwareManifest) async {
-        downloading = true
-        // A cancelled download already cleared the flag, and a new one may
-        // have set it again since.
-        defer { if !Task.isCancelled { downloading = false } }
+    private func download(_ manifest: FirmwareManifest, session: CBCharacteristic) async {
+        guard !Task.isCancelled else { return }
+        defer {
+            // A new install can own these fields after cancellation.
+            if !Task.isCancelled {
+                installTask = nil
+                downloading = false
+            }
+        }
         do {
             let bytes = try await FirmwareUpdateRepository.downloadBinary(manifest.url)
             guard !Task.isCancelled else { return }
@@ -180,7 +185,7 @@ final class FirmwareUpdateManager {
                 }
             }
             uploadingLocal = false
-            ota.start(firmware: bytes)
+            ota.start(firmware: bytes, session: session)
         } catch {
             // Cancel Update stops the download on purpose: nothing to report.
             guard !Task.isCancelled else { return }
@@ -190,23 +195,35 @@ final class FirmwareUpdateManager {
     }
 
     @MainActor
-    func installLocal(_ bytes: Data) -> Bool {
-        guard bytes.first == Self.espImageMagic else { return false }
+    func installLocal(_ bytes: Data) -> String? {
+        guard !disposed, !downloading, let session = ota.installSession() else { return nil }
+        guard bytes.first == Self.espImageMagic else {
+            return String(localized: "The selected file is not a DashKit firmware image")
+        }
         uploadingLocal = true
-        ota.start(firmware: bytes)
-        return true
+        ota.start(firmware: bytes, session: session)
+        return nil
     }
 
     func cancel() {
-        installTask?.cancel()
-        installTask = nil
-        downloading = false
+        cancelDownload()
         ota.cancel()
     }
 
-    func dispose() {
+    private func cancelDownload() {
         installTask?.cancel()
-        ota.cancel()
+        installTask = nil
+        downloading = false
+    }
+
+    func dismissError() {
+        ota.dismissError()
+    }
+
+    func dispose() {
+        disposed = true
+        cancelDownload()
+        ota.dispose()
         versionReader.dispose()
     }
 }

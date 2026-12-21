@@ -1,5 +1,6 @@
 package com.softwiredtech.dashpilot.ble
 
+import android.bluetooth.BluetoothGatt
 import android.content.Context
 import android.util.Log
 import com.softwiredtech.dashpilot.api.FirmwareManifest
@@ -13,8 +14,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import java.security.MessageDigest
 import com.softwiredtech.dashpilot.R
@@ -113,17 +118,26 @@ class FirmwareUpdateManager(
      * [cancel] stops the download too.
      */
     fun install(manifest: FirmwareManifest) {
-        installJob?.cancel()
-        installJob = scope.launch { download(manifest) }
+        val session = installSession() ?: return
+        _downloadProgress.value = 0f
+        installJob = scope.launch { download(manifest, session) }
     }
 
-    private suspend fun download(manifest: FirmwareManifest) {
+    private fun installSession(): BluetoothGatt? {
+        if (!scope.isActive || installJob != null || otaState.value != OtaState.Idle) return null
+        return ota.installSession()
+    }
+
+    private suspend fun download(manifest: FirmwareManifest, session: BluetoothGatt) {
+        val job = currentCoroutineContext().job
         try {
-            _downloadProgress.value = 0f
-            val bytes = FirmwareUpdateRepository.downloadBinary(manifest.url) { p ->
-                _downloadProgress.value = p
+            val bytes = FirmwareUpdateRepository.downloadBinary(manifest.url) { progress ->
+                // OkHttp can deliver a final callback after the next download starts.
+                scope.launch {
+                    if (installJob === job && job.isActive) _downloadProgress.value = progress
+                }
             }
-            _downloadProgress.value = null
+            job.ensureActive()
 
             val expected = manifest.sha256?.trim()?.lowercase()
             if (!expected.isNullOrEmpty()) {
@@ -135,34 +149,48 @@ class FirmwareUpdateManager(
                 }
             }
             uploadingLocal = false
-            ota.start(bytes)
+            ota.start(bytes, session)
         } catch (e: CancellationException) {
             // Cancel Update stops the download on purpose: nothing to report.
             throw e
         } catch (e: Exception) {
+            job.ensureActive()
             Log.e(TAG, "Download failed", e)
-            _downloadProgress.value = null
             _check.value = Check.Error(manager.context.getString(R.string.fw_error_download_failed))
+        } finally {
+            if (installJob === job) {
+                installJob = null
+                _downloadProgress.value = null
+            }
         }
     }
 
-    fun installLocal(bytes: ByteArray): Boolean {
-        if (bytes.firstOrNull() != ESP_IMAGE_MAGIC) return false
+    /** Return a file error only if the selected image is invalid. */
+    fun installLocal(bytes: ByteArray): Int? {
+        val session = installSession() ?: return null
+        if (bytes.firstOrNull() != ESP_IMAGE_MAGIC) return R.string.fw_error_not_firmware
         uploadingLocal = true
-        ota.start(bytes)
-        return true
+        ota.start(bytes, session)
+        return null
     }
 
     fun cancel() {
+        cancelDownload()
+        ota.cancel()
+    }
+
+    private fun cancelDownload() {
         installJob?.cancel()
         installJob = null
-        ota.cancel()
         _downloadProgress.value = null
     }
 
+    fun dismissError() = ota.dismissError()
+
     fun dispose() {
+        cancelDownload()
         scope.cancel()
-        ota.cancel()
+        ota.dispose()
         versionReader.dispose()
     }
 

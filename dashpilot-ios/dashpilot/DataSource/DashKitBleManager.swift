@@ -3,6 +3,40 @@ import CoreBluetooth
 import Observation
 import UIKit
 
+// BLE callbacks update the deadline before the UI receives a dashboard snapshot.
+@Observable
+final class ParkSignal {
+    @ObservationIgnored private let lock = NSLock()
+    @ObservationIgnored private var deadline: TimeInterval = 0
+    private var visible = false
+    @ObservationIgnored private var expiry: DispatchWorkItem?
+
+    var isFresh: Bool { lock.withLock { ProcessInfo.processInfo.systemUptime < deadline } }
+    var isParked: Bool { visible && isFresh }
+
+    func observe(_ gear: Int32) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let changed = lock.withLock {
+            let wasParked = deadline > now
+            deadline = gear == 1 ? now + 0.5 : 0
+            return wasParked != (gear == 1)
+        }
+        if changed { DispatchQueue.main.async { [weak self] in self?.refresh() } }
+    }
+
+    private func refresh() {
+        let remaining = lock.withLock { deadline - ProcessInfo.processInfo.systemUptime }
+        expiry?.cancel()
+        expiry = nil
+        visible = remaining > 0
+        if visible {
+            let timer = DispatchWorkItem { [weak self] in self?.refresh() }
+            expiry = timer
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: timer)
+        }
+    }
+}
+
 /// Fan-out abstraction for GATT events, mirroring the Android `GattListener`.
 /// The data source, firmware-version reader and OTA updater each register one.
 protocol DashKitGattListener: AnyObject {
@@ -90,6 +124,7 @@ final class DashKitBleManager: NSObject {
 
     /// UI-facing state, mirrored from `state` on the main queue.
     private(set) var connectionState: ConnectionStatus = .disconnected
+    let parkSignal = ParkSignal()
 
     /// Invoked on the main queue after every state change (the
     /// ConnectionViewModel uses this to surface BLE errors).
@@ -240,24 +275,67 @@ final class DashKitBleManager: NSObject {
         }
     }
 
-    // MARK: - Writes/reads used by VehicleControl and the settings screen
+    // CoreBluetooth returns responses in write order, without the payload.
+    // Keep one slot per write, including pings. Never queue the commands for replay.
+    @ObservationIgnored private var canNotifications: CBCharacteristic?
+    @ObservationIgnored private var controlCharacteristic: CBCharacteristic?
+    @ObservationIgnored private var controlResponses: [(Error?) -> Void] = []
 
-    /// Returns the characteristic with the given UUID on a discovered service,
-    /// or nil when the link is down or discovery hasn't finished. Callable
-    /// from any thread except the manager's own BLE queue.
-    func characteristic(service: CBUUID, characteristic: CBUUID) -> CBCharacteristic? {
+    /// Call from outside the BLE queue. Only user commands need a refusal callback.
+    func writeControl(_ payload: Data, requiresPark: Bool, onRefused: (() -> Void)?) -> Bool {
         queue.sync {
-            guard let p = peripheral, state == .connected else { return nil }
-            return p.services?
-                .first { $0.uuid == service }?
-                .characteristics?
-                .first { $0.uuid == characteristic }
+            guard let peripheral, let controlCharacteristic, !requiresPark || parkSignal.isFresh else { return false }
+            return writeControlOnQueue(payload, peripheral: peripheral, characteristic: controlCharacteristic) {
+                [weak self] error in
+                guard error != nil, let onRefused else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.queue.sync(execute: { self.controlCharacteristic === controlCharacteristic })
+                    else { return }
+                    onRefused()
+                }
+            }
         }
+    }
+
+    // Call only from the main queue. Each BLE connection has a new characteristic.
+    var otaControl: CBCharacteristic? {
+        queue.sync {
+            guard state == .connected, let peripheral, peripheral.state == .connected else { return nil }
+            return peripheral.services?.first { $0.uuid == DashKitGatt.otaService }?
+                .characteristics?.first { $0.uuid == DashKitGatt.otaControlCharacteristic }
+        }
+    }
+
+    func writeOtaPing(peripheral: CBPeripheral, characteristic: CBCharacteristic,
+                      completion: @escaping (Error?) -> Void) -> Bool {
+        let ping = VehicleControl.payload(opcode: VehicleControl.cmdPing, value: 1)
+        return queue.sync {
+            writeControlOnQueue(ping, peripheral: peripheral, characteristic: characteristic) { error in
+                DispatchQueue.main.async { completion(error) }
+            }
+        }
+    }
+
+    private func writeControlOnQueue(
+        _ payload: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic,
+        completion: @escaping (Error?) -> Void
+    ) -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard peripheral === self.peripheral, characteristic === controlCharacteristic else { return false }
+        controlResponses.append(completion)
+        peripheral.writeValue(payload, for: characteristic, type: .withResponse)
+        return true
     }
 
     // MARK: - Internals (all on `queue`)
 
     private func setState(_ newState: ConnectionStatus, issue: DashKitBleIssue? = nil) {
+        if newState != .connected {
+            parkSignal.observe(0)
+            canNotifications = nil
+            controlCharacteristic = nil
+            controlResponses.removeAll()
+        }
         state = newState
         // @Observable mutation observed by SwiftUI — hop to the main queue.
         DispatchQueue.main.async {
@@ -513,7 +591,10 @@ extension DashKitBleManager: CBPeripheralDelegate {
         // declaring the connection ready.
         let services = peripheral.services ?? []
         guard services.allSatisfy({ $0.characteristics != nil }) else { return }
-        guard state != .connected else { return }
+        guard peripheral === self.peripheral, state != .connected else { return }
+        let can = services.first { $0.uuid == DashKitGatt.canService }?.characteristics
+        canNotifications = can?.first { $0.uuid == DashKitGatt.canCharacteristic }
+        controlCharacteristic = can?.first { $0.uuid == DashKitGatt.controlCharacteristic }
         print("[DashKitBleManager] discovered \(services.count) services; connected")
         attemptCount = 0
         connectedAt = ProcessInfo.processInfo.systemUptime
@@ -525,6 +606,8 @@ extension DashKitBleManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        if characteristic.uuid == DashKitGatt.canCharacteristic && characteristic !== canNotifications { return }
         if characteristic.properties.contains(.notify), error == nil, let value = characteristic.value {
             forEachListener { $0.onCharacteristicChanged(characteristic, value: value) }
         }
@@ -537,6 +620,14 @@ extension DashKitBleManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
+        if characteristic.uuid == DashKitGatt.controlCharacteristic {
+            guard peripheral === self.peripheral, characteristic === controlCharacteristic,
+                !controlResponses.isEmpty
+            else { return }
+            let completion = controlResponses.removeFirst()
+            completion(error)
+            return
+        }
         forEachListener { $0.onCharacteristicWrite(characteristic, error: error) }
     }
 

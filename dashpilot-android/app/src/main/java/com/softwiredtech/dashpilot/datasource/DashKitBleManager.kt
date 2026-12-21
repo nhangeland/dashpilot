@@ -18,13 +18,51 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import android.util.Log
 import com.google.firebase.crashlytics.FirebaseCrashlytics
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import com.softwiredtech.dashpilot.ble.VehicleControl
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import com.softwiredtech.dashpilot.R
+
+// The freshness window matches the one in DashKit. Only gear frames renew it.
+class ParkSignal(private val now: () -> Long = SystemClock::elapsedRealtime) {
+    @Volatile private var deadline = 0L
+    private var visible by mutableStateOf(false)
+    private val handler by lazy { Handler(Looper.getMainLooper()) }
+
+    val isParked: Boolean get() = visible && now() < deadline
+
+    @Synchronized fun observe(gear: Int) {
+        if (gear != 1) return clear()
+        deadline = now() + 500
+        if (visible) return
+        visible = true
+        handler.postDelayed(expire, 500)
+    }
+
+    @Synchronized fun clear() {
+        deadline = 0L
+        if (visible) {
+            visible = false
+            handler.removeCallbacks(expire)
+        }
+    }
+
+    private val expire = object : Runnable {
+        override fun run() = synchronized(this@ParkSignal) {
+            val remaining = deadline - now()
+            if (remaining > 0) handler.postDelayed(this, remaining) else visible = false
+            Unit
+        }
+    }
+}
 
 interface GattListener {
     fun onServicesReady(gatt: BluetoothGatt) {}
@@ -38,6 +76,27 @@ interface GattListener {
 // Dedicated type so BLE connection failures group under their own
 // Crashlytics issues instead of a generic java.lang.Exception.
 class BleConnectionException(message: String) : Exception(message)
+
+// Android can clear its busy flag before the app receives the callback.
+// Reserve the response slot before dispatch. Never store or retry the command.
+internal class GattSession<Gatt : Any>(val gatt: Gatt) {
+    private val controlResponse = AtomicReference<((Int) -> Unit)?>(null)
+
+    fun writeControl(g: Gatt, completion: (Int) -> Unit, dispatch: () -> Boolean): Boolean {
+        if (g !== gatt || !controlResponse.compareAndSet(null, completion)) return false
+        var sent = false
+        try {
+            sent = dispatch()
+            return sent
+        } finally {
+            if (!sent) controlResponse.compareAndSet(completion, null)
+        }
+    }
+
+    fun completeControl(g: Gatt, status: Int) {
+        if (g === gatt) controlResponse.getAndSet(null)?.invoke(status)
+    }
+}
 
 @SuppressLint("MissingPermission")
 class DashKitBleManager(context: Context) {
@@ -81,13 +140,25 @@ class DashKitBleManager(context: Context) {
         private const val SUBSCRIBE_RETRY_DELAY_MS = 250L
     }
 
+    val parkSignal = ParkSignal()
+
     private val crashlytics = FirebaseCrashlytics.getInstance()
 
     private val _connectionState = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
     val connectionState: StateFlow<ConnectionStatus> = _connectionState
 
-    var gatt: BluetoothGatt? = null
-        private set
+    @Volatile
+    @set:Synchronized
+    private var session: GattSession<BluetoothGatt>? = null
+        set(value) {
+            parkSignal.clear()
+            field = value
+        }
+    val gatt: BluetoothGatt? get() = session?.gatt
+
+    @Synchronized fun observeGear(source: BluetoothGatt, gear: Int) {
+        if (gatt === source && connectionState.value == ConnectionStatus.Connected) parkSignal.observe(gear)
+    }
 
     var mtu: Int = 23
         private set
@@ -310,7 +381,7 @@ class DashKitBleManager(context: Context) {
                 pendingGatt = null
                 Log.d(TAG, "Connected to GATT server")
                 crashlytics.log("BLE: GATT connected (bondState=${g.device.bondState})")
-                gatt = g
+                session = GattSession(g)
                 discoveryStarted = false
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 // Pin the link to 1M PHY (firmware 0.1.4+ requests 1M too; older
@@ -356,8 +427,8 @@ class DashKitBleManager(context: Context) {
                 }
                 Log.d(TAG, "Disconnected from GATT server")
                 val reachedConnected = _connectionState.value == ConnectionStatus.Connected
+                session = null
                 try { g.close() } catch (_: Exception) {}
-                gatt = null
                 discoveryStarted = false
                 if (!reachedConnected) {
                     // Link dropped before the connection was fully up: DashKit
@@ -508,6 +579,10 @@ class DashKitBleManager(context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (characteristic.uuid == VehicleControl.CONTROL_CHAR_UUID) {
+                session?.completeControl(g, status)
+                return
+            }
             forEachListener { it.onCharacteristicWrite(g, characteristic, status) }
         }
 
@@ -584,8 +659,9 @@ class DashKitBleManager(context: Context) {
         unregisterBondReceiver()
         pendingGatt?.let { try { it.close() } catch (_: Exception) {} }
         pendingGatt = null
-        gatt?.close()
-        gatt = null
+        val previous = gatt
+        session = null
+        previous?.close()
         discoveryStarted = false
         _connectionState.value = ConnectionStatus.Disconnected
         forEachListener { it.onDisconnected() }
@@ -729,7 +805,8 @@ class DashKitBleManager(context: Context) {
         serviceUuid: UUID,
         charUuid: UUID,
         payload: ByteArray,
-        logTag: String
+        logTag: String,
+        onControlRefused: (() -> Unit)? = null
     ): Boolean {
         val gatt = gatt ?: run {
             Log.w(logTag, "No GATT connection; cannot write command")
@@ -739,6 +816,24 @@ class DashKitBleManager(context: Context) {
             Log.w(logTag, "Characteristic $charUuid not found; firmware may be older")
             return false
         }
+        if (charUuid != VehicleControl.CONTROL_CHAR_UUID) return write(gatt, characteristic, payload)
+        return writeControl(gatt, characteristic, payload) { status ->
+            if (status != BluetoothGatt.GATT_SUCCESS && onControlRefused != null) {
+                handler.post { if (this.gatt === gatt) onControlRefused() }
+            }
+        }
+    }
+
+    internal fun writeControl(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        payload: ByteArray,
+        completion: (Int) -> Unit
+    ): Boolean = session?.writeControl(gatt, completion) {
+        write(gatt, characteristic, payload)
+    } ?: false
+
+    private fun write(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, payload: ByteArray): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             gatt.writeCharacteristic(
                 characteristic,

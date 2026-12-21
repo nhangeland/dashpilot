@@ -88,6 +88,11 @@ import com.softwiredtech.dashpilot.vehicle.VehicleProfileLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import androidx.compose.runtime.snapshotFlow
+import com.softwiredtech.dashpilot.ble.FirmwareFeature
+import com.softwiredtech.dashpilot.ble.FirmwareFeatures
+import com.softwiredtech.dashpilot.ui.controls.REGEN_LIMIT_CYCLE_CONTROL_ID
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -357,8 +362,27 @@ class ConnectionViewModel : ViewModel() {
     }
 
     private fun pushFingerAction(fingers: Int, id: String?) {
+        if (id == REGEN_LIMIT_CYCLE_CONTROL_ID) return // syncRegenBindings waits for support.
         val actionValue = controlById(id)?.gestureValue ?: VehicleControl.GESTURE_ACTION_NONE
         _bleManager.value?.let { VehicleControl.sendFingerAction(it, fingers, actionValue) }
+    }
+
+    // Retry only the saved configuration, never the gesture itself.
+    private suspend fun syncRegenBindings(manager: DashKitBleManager) {
+        combine(snapshotFlow { FirmwareFeatures.supports(FirmwareFeature.REGEN_LIMIT) },
+            _connectionStatus, _fingerActions) { supported, status, actions ->
+            if (supported && status == ConnectionStatus.Connected) {
+                actions.filterValues { it == REGEN_LIMIT_CYCLE_CONTROL_ID }.keys
+            } else emptySet()
+        }.distinctUntilChanged().collectLatest { slots ->
+            for (fingers in slots) {
+                for (attempt in 1..8) {
+                    if (_bleManager.value !== manager || manager.connectionState.value != ConnectionStatus.Connected) return@collectLatest
+                    if (VehicleControl.sendFingerAction(manager, fingers, VehicleControl.GESTURE_REGEN_CYCLE)) break
+                    delay(250)
+                }
+            }
+        }
     }
 
     enum class StartupRoute { LOADING, ONBOARDING_DASHKIT, AUTOCONNECT_DASHKIT, DEFAULT }
@@ -416,6 +440,15 @@ class ConnectionViewModel : ViewModel() {
                 scanForDashKit(context)
             } ?: StartupRoute.DEFAULT
             _startupTarget.value = StartupTarget(route, generation)
+        }
+    }
+
+    fun completeOnboarding(context: Context) {
+        setOnboardingCompleted(context, true)
+        // A new Activity reads this target again from the same ViewModel.
+        val target = _startupTarget.value
+        if (target.route == StartupRoute.ONBOARDING_DASHKIT) {
+            _startupTarget.value = target.copy(route = StartupRoute.DEFAULT)
         }
     }
 
@@ -508,6 +541,9 @@ class ConnectionViewModel : ViewModel() {
         dataSourceType: String,
         userInitiated: Boolean = false,
     ) {
+        val current = _connectionStatus.value
+        if (current !is ConnectionStatus.Disconnected && current !is ConnectionStatus.Error) return
+
         if (dataSourceType == DataSourceType.DASHKIT && !hasBluetoothPermission(context)) {
             val gate = blePermissionGate
             if (gate != null) {
@@ -518,8 +554,8 @@ class ConnectionViewModel : ViewModel() {
             return
         }
 
-        val current = _connectionStatus.value
-        if (current !is ConnectionStatus.Disconnected && current !is ConnectionStatus.Error) return
+        // A failed or dropped link still owns the decoder, collectors and bond receiver.
+        if (_bleManager.value != null) teardownConnection()
 
         if (userInitiated) userSelectedType = dataSourceType
         lastDataSourceType = dataSourceType
@@ -545,7 +581,9 @@ class ConnectionViewModel : ViewModel() {
             val ds = when (dataSourceType) {
                 DataSourceType.DASHKIT -> {
                     val manager = DashKitBleManager(context)
+                    ControlsState.parkSignal = manager.parkSignal
                     _bleManager.value = manager
+                    launch { syncRegenBindings(manager) }
                     launch {
                         var bleStarted = false
                         manager.connectionState.collect { st ->
@@ -557,7 +595,8 @@ class ConnectionViewModel : ViewModel() {
                             }
                             if (st !is ConnectionStatus.Connected) {
                                 ControlsState.regenLimit = VehicleControl.REGEN_LIMIT_DEFAULT
-                                ControlsState.regenLimitSelectable = true
+                                ControlsState.regenLimitSelectable = false
+                                FirmwareFeatures.regenSetOpcode = null
                                 ControlsState.carInGear = false
                             }
                             if (st !is ConnectionStatus.Connected && _connectionStatus.value != st) {
@@ -658,6 +697,7 @@ class ConnectionViewModel : ViewModel() {
                     val actions = getFingerActions(context)
                     _fingerActions.value = actions
                     for (fingers in 3..5) {
+                        if (actions[fingers] == REGEN_LIMIT_CYCLE_CONTROL_ID) continue
                         val actionValue = controlById(actions[fingers])?.gestureValue
                             ?: VehicleControl.GESTURE_ACTION_NONE
                         VehicleControl.sendFingerAction(mgr, fingers, actionValue)
@@ -721,8 +761,10 @@ class ConnectionViewModel : ViewModel() {
         _dataSource.value = null
         _bleManager.value?.disconnect()
         _bleManager.value = null
+        ControlsState.parkSignal = null
         ControlsState.regenLimit = VehicleControl.REGEN_LIMIT_DEFAULT
-        ControlsState.regenLimitSelectable = true
+        ControlsState.regenLimitSelectable = false
+        FirmwareFeatures.regenSetOpcode = null
         ControlsState.carInGear = false
         ControlsState.demoMode = false
         _activeSourceType.value = null
@@ -741,12 +783,7 @@ class ConnectionViewModel : ViewModel() {
         )
     }
 
-    /** Connect button on the DashKit tab. Drops the remnants of a failed or
-     * dropped session (an error, or the pairing-window drop) first. */
     fun connectDashKit(context: Context) {
-        val current = _connectionStatus.value
-        if (current !is ConnectionStatus.Disconnected && current !is ConnectionStatus.Error) return
-        if (_bleManager.value != null) teardownConnection()
         connect(context, "", DataSourceType.DASHKIT, userInitiated = true)
     }
 

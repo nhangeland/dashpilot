@@ -356,20 +356,18 @@ class MainActivity : ComponentActivity() {
                             popExitTransition = { ExitTransition.None }
                         ) {
                             composable<OnboardingRoute> {
+                                val finishOnboarding = {
+                                    connectionVM.completeOnboarding(context)
+                                    navController.navigate(SetupRoute) {
+                                        popUpTo(OnboardingRoute) { inclusive = true }
+                                    }
+                                }
                                 OnboardingScreen(
                                     connectionVM = connectionVM,
-                                    onFinish = {
-                                        setOnboardingCompleted(context, true)
-                                        navController.navigate(SetupRoute) {
-                                            popUpTo(OnboardingRoute) { inclusive = true }
-                                        }
-                                    },
+                                    onFinish = finishOnboarding,
                                     onSkip = {
                                         connectionVM.disconnect(context)
-                                        setOnboardingCompleted(context, true)
-                                        navController.navigate(SetupRoute) {
-                                            popUpTo(OnboardingRoute) { inclusive = true }
-                                        }
+                                        finishOnboarding()
                                     }
                                 )
                             }
@@ -422,9 +420,7 @@ class MainActivity : ComponentActivity() {
                                     dashState = dashStateFlow,
                                     bleManager = manager,
                                     connectionStatus = connectionStatus,
-                                    onConnect = {
-                                        connectionVM.connect(context, "", DataSourceType.DASHKIT, userInitiated = true)
-                                    },
+                                    onConnect = { connectionVM.connectDashKit(context) },
                                     onBack = { navController.popBackStack() }
                                 )
                             }
@@ -443,9 +439,7 @@ class MainActivity : ComponentActivity() {
                                     acSwing = acSwing,
                                     onAcSwingChange = { connectionVM.updateAcSwing(context, it) },
                                     connectionStatus = connectionStatus,
-                                    onConnect = {
-                                        connectionVM.connect(context, "", DataSourceType.DASHKIT, userInitiated = true)
-                                    },
+                                    onConnect = { connectionVM.connectDashKit(context) },
                                     onBack = { navController.popBackStack() }
                                 )
                             }
